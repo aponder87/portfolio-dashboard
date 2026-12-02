@@ -5,12 +5,11 @@ Run:
     pip install streamlit pandas numpy plotly
     streamlit run app.py
 
-This app reads the pickle produced by build_v13_periods.py (v13_data.pkl).
-To refresh the data, re-run the build pipeline:
-    python build_v13_data.py && python build_v13_bm.py && python build_v13_periods.py
-...then restart Streamlit (or click 'Refresh data' in the sidebar).
+Data comes straight from the Datastream workbook (Model Performance.xlsx) in
+this repo, processed by pipeline.py (the former Colab notebook).
+To refresh: refresh the DSGRID in Excel, save, and upload the workbook to the
+repo. Streamlit Cloud redeploys and rebuilds the data automatically.
 """
-import pickle
 from pathlib import Path
 
 import numpy as np
@@ -44,21 +43,30 @@ div[data-testid="stHorizontalBlock"] {gap: 1rem;}
 # ─────────────────────────────────────────────────────────────────────────────
 # Data loading
 # ─────────────────────────────────────────────────────────────────────────────
-DATA_PATH = Path(__file__).parent / "v13_data.pkl"
+APP_DIR = Path(__file__).parent
 
 
-@st.cache_data(show_spinner="Loading portfolio data...")
-def load_data(path_str: str, mtime: float):
-    """Load the pickle. The mtime arg busts the cache when the file changes."""
-    with open(path_str, "rb") as f:
-        return pickle.load(f)
+def find_workbook():
+    """Accept 'Model Performance.xlsx' or 'Model_Performance.xlsx' (newest wins)."""
+    files = [f for f in APP_DIR.glob("Model*Performance*.xlsx") if not f.name.startswith("~$")]
+    return max(files, key=lambda f: f.stat().st_mtime) if files else None
+
+
+@st.cache_data(show_spinner="Building portfolio data from the workbook (about 20 seconds)...")
+def load_data(path_str: str, file_size: int, cal: tuple):
+    """Run the pipeline. file_size/cal args bust the cache when inputs change."""
+    import pipeline
+    return pipeline.build(path_str, *cal)
 
 
 def get_data():
-    if not DATA_PATH.exists():
-        st.error(f"Data file not found: {DATA_PATH}. Run the build pipeline first.")
+    wb = find_workbook()
+    if wb is None:
+        st.error("No 'Model Performance.xlsx' found in the repo. Upload the workbook to GitHub.")
         st.stop()
-    return load_data(str(DATA_PATH), DATA_PATH.stat().st_mtime)
+    import pipeline
+    cal = (pipeline.CALIBRATION_DATE, pipeline.CALIBRATION_TOTAL, pipeline.CALIBRATION_CASH)
+    return load_data(str(wb), wb.stat().st_size, cal)
 
 
 D = get_data()
@@ -83,7 +91,7 @@ bm_growth_100 = D["bm_growth_100"]
 bm_period_returns = D["bm_period_returns"]
 benchmark_name = D["benchmark_name"]
 
-# Optional secondary benchmark (S&P 500). Falls back gracefully if older pickle.
+# Optional secondary benchmark (S&P 500). Not built by the pipeline yet.
 HAS_BM2 = "bm2_growth_100" in D
 if HAS_BM2:
     bm2_growth_100 = D["bm2_growth_100"]
@@ -145,7 +153,11 @@ with st.sidebar:
     if st.button("🔄 Refresh data", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
-    st.caption("Re-run the build pipeline then click refresh.")
+    st.caption("Upload a new Model Performance.xlsx to GitHub to update.")
+    if D.get("data_warnings"):
+        with st.expander(f"⚠️ Data warnings ({len(D['data_warnings'])})", expanded=True):
+            for w in D["data_warnings"]:
+                st.warning(w)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
