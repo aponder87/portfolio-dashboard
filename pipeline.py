@@ -444,6 +444,31 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
         flow_during = ext_flow[(ext_flow.index > sd) & (ext_flow.index <= AS_OF)].sum()
         period_portfolio_pl[p] = v_end - v_start - flow_during
 
+    # Turnover: min(purchases, sales) / average portfolio value over the period
+    # (standard fund-turnover definition, not annualised).
+    _bs = trading_raw[trading_raw['Direction'].isin(['Buy', 'Sell'])]
+    buy_flow = pd.Series(0.0, index=date_range)
+    sell_flow = pd.Series(0.0, index=date_range)
+    for _, tr in _bs.iterrows():
+        valid = date_range[date_range >= tr['Trade date']]
+        if valid.empty: continue
+        v = abs(tr['Value (£)']) if not pd.isna(tr['Value (£)']) else 0
+        if tr['Direction'] == 'Buy': buy_flow[valid[0]] += v
+        else: sell_flow[valid[0]] += v
+    period_turnover = {}
+    for p in PERIODS:
+        sd, _ = period_data[p]
+        win = (date_range > sd) & (date_range <= AS_OF)
+        buys, sells = buy_flow[win].sum(), sell_flow[win].sum()
+        avg_val = portfolio[(date_range >= sd) & (date_range <= AS_OF)].mean()
+        _to = min(buys, sells) / avg_val if avg_val > 0 else None
+        _yrs = (AS_OF - sd).days / 365.25
+        period_turnover[p] = {
+            'turnover': _to,
+            'turnover_ann': _to / _yrs if (_to is not None and _yrs > 1.01) else None,
+            'buys': buys, 'sells': sells, 'avg_value': avg_val,
+        }
+
     def get_display_co(canonical):
         for inst, info in instrument_info.items():
             if inst == canonical: return info['display_co']
@@ -535,6 +560,7 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
         'period_stock_avgweight': period_stock_avgweight,
         'co_trade_flow': co_trade_flow, 'company_daily_returns': company_daily_returns,
         'data_warnings': data_warnings,
+        'period_turnover': period_turnover, 'buy_flow': buy_flow, 'sell_flow': sell_flow,
     }
 
 

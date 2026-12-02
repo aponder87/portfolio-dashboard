@@ -82,6 +82,7 @@ growth_100 = D["growth_100"]
 all_period_contribs = D["all_period_contribs"]
 period_data = D["period_data"]
 period_std = D["period_std"]
+period_turnover = D.get("period_turnover", {})
 period_portfolio_pl = D["period_portfolio_pl"]
 period_stock_returns = D["period_stock_returns"]
 period_stock_pl = D["period_stock_pl"]
@@ -126,6 +127,11 @@ def fmt_gbp(v, decimals=0):
 def fmt_pct(v, decimals=2):
     if v is None or (isinstance(v, float) and np.isnan(v)): return "—"
     return f"{v*100:+.{decimals}f}%"
+
+
+def fmt_turnover(v, ann=None):
+    if v is None or (isinstance(v, float) and np.isnan(v)): return "—"
+    return f"{v*100:.1f}%" + (f" ({ann*100:.0f}% p.a.)" if ann is not None else "")
 
 
 def delta_color(v):
@@ -173,10 +179,15 @@ if page == "Dashboard":
     pl = period_portfolio_pl[period]
 
     # Top KPI row
-    c1, c2, c3, c4 = st.columns(4)
+    to = period_turnover.get(period, {})
+    c1, c2, c3, c3b, c4 = st.columns(5)
     c1.metric("PORTFOLIO VALUE", fmt_gbp(D["PORTFOLIO_VALUE"]))
     c2.metric("SELECTED RETURN", fmt_pct(ret), delta_color=delta_color(ret))
     c3.metric("STD DEV (ANN)", fmt_pct(std, 1) if std is not None else "—", delta_color="off")
+    c3b.metric("TURNOVER", fmt_turnover(to.get("turnover"), to.get("turnover_ann")),
+               help="min(purchases, sales) ÷ average portfolio value over the period. "
+                    f"Buys {fmt_gbp(to.get('buys'))} · Sells {fmt_gbp(to.get('sells'))} · "
+                    f"Avg value {fmt_gbp(to.get('avg_value'))}" if to else None)
     c4.metric("SELECTED P&L", fmt_gbp(pl), delta_color=delta_color(pl))
 
     # Second row
@@ -223,11 +234,14 @@ if page == "Dashboard":
             "Start": psd.strftime("%d/%m/%Y"),
             "Return": fmt_pct(pret),
             "Std Dev": fmt_pct(pstd, 1) if pstd is not None else "—",
+            "Turnover": fmt_turnover(period_turnover.get(p, {}).get("turnover"),
+                                     period_turnover.get(p, {}).get("turnover_ann")),
             "P&L": fmt_gbp(ppl),
             "Top contributor": f"{top[0]} ({fmt_pct(top[1])})",
             "Bottom contributor": f"{bot[0]} ({fmt_pct(bot[1])})",
         })
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.caption("Turnover = min(purchases, sales) ÷ average portfolio value over the period . Periods over a year also show the annual rate.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
