@@ -404,7 +404,11 @@ elif page == "Stock Detail":
         trading_raw["Direction"].isin(["Buy", "Sell"])
     ].sort_values("Trade date").copy()
     if len(th):
-        th_disp = th[["Trade date", "Direction", "EIKON Name", "Quantity", "Value (£)", "Description"]].copy()
+        cols = [c for c in ["Trade date", "Direction", "EIKON Name", "Quantity", "Value (£)", "Trading Costs"]
+                if c in th.columns]
+        th_disp = th[cols].copy()
+        if "Trading Costs" in th_disp:
+            th_disp["Trading Costs"] = th_disp["Trading Costs"].apply(lambda v: fmt_gbp(v, 2))
         th_disp["Trade date"] = th_disp["Trade date"].dt.strftime("%d/%m/%Y")
         th_disp["Value (£)"] = th_disp["Value (£)"].apply(lambda v: fmt_gbp(v, 2))
         st.dataframe(th_disp, hide_index=True, use_container_width=True)
