@@ -59,6 +59,12 @@ TRI_DUPLICATE_RENAMES = {
     ('SHOPIFY SUBORDINATE VOTING A - TOT RETURN IND', 1): 'SHOPIFY SUBORDINATE (TSX) VOTING A - TOT RETURN IND',
     ('SHOPIFY SUBORDINATE VOTING A - TOT RETURN IND', 2): 'SHOPIFY SUBORDINATE(NAS) VOTING A - TOT RETURN IND',
 }
+# From this trade date onward, "Value (£)" is entered as the contract-note
+# consideration BEFORE charges (earlier rows are the settled amount after
+# charges). The pipeline converts these rows to settled amounts using the
+# Trading Costs column, so cash and cost basis are consistent throughout.
+GROSS_VALUE_FROM = '2026-06-04'
+
 # Traded instruments that have never been priced by the model (kept as-is so the
 # history matches the Colab version). Add a mapping above to start valuing them.
 KNOWN_UNPRICED = {
@@ -95,6 +101,8 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
     trading_raw['Canonical'] = trading_raw['EIKON Name'].apply(normalize_instrument)
     data_warnings = []
 
+    # Convert gross (pre-charge) values to settled amounts - see GROSS_VALUE_FROM.
+    # Done after the sign check below.
     # Sign check: buys must be cash out (negative), sells cash in (positive).
     _v = trading_raw['Value (£)']
     _bad = ((trading_raw['Direction'] == 'Buy') & (_v > 0)) | ((trading_raw['Direction'] == 'Sell') & (_v < 0))
@@ -106,6 +114,11 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
             f'sells positive) and were corrected for this build: '
             + ', '.join(f"{r['Trade date']:%d/%m/%y} {r['Direction']} {r['EIKON Name']}" for _, r in _rows.iterrows())
             + '. Fix them in the Trading sheet to clear this message.')
+
+    _gross = (trading_raw['Direction'].isin(['Buy', 'Sell'])
+              & (trading_raw['Trade date'] >= pd.Timestamp(GROSS_VALUE_FROM)))
+    _tc = trading_raw['Trading Costs'].fillna(0).abs()
+    trading_raw.loc[_gross, 'Value (£)'] = trading_raw.loc[_gross, 'Value (£)'] - _tc[_gross]
 
     tri_raw = pd.read_excel(INPUT_FILE, sheet_name='Returns', header=None)
     tri_names_raw = tri_raw.iloc[3, 1:].tolist()
