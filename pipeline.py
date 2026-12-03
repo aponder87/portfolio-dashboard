@@ -6,15 +6,15 @@ Colab notebook "portfolio_data_refresh" (cell 4), wrapped as build().
 To refresh the dashboard: refresh the DSGRID in Excel, save, and upload the
 workbook to this repo. Streamlit Cloud redeploys and rebuilds automatically.
 
-Calibration anchor: update the three CALIBRATION_* values below when you have
-a newer HL statement (edit this file on GitHub with the pencil icon).
+Valuation: holdings are valued as quantity x Datastream closing price in GBP
+(Prices sheet, datatype X(P)~£). Stock returns and contributions use the total
+return index (Returns sheet, X(RI)~£), so each company's dividends stay with
+that company. Income transfers (EIKON Name "INCOME") count as performance.
+No calibration to HL statements is needed.
 """
-# ─────────────────────────────────────────────────────────────────────────────
-# CALIBRATION ANCHOR (was notebook cell 3)
-# ─────────────────────────────────────────────────────────────────────────────
-CALIBRATION_DATE  = '2026-04-21'   # date of the HL statement (YYYY-MM-DD)
-CALIBRATION_TOTAL = 433954.00      # HL total portfolio value (£)
-CALIBRATION_CASH  = 40.70          # cash balance on that date (£)
+# Trade price vs that day's close: flag an instrument if its typical gap is
+# bigger than this (wrong units, missed split, wrong series).
+PRICE_CHECK_TOLERANCE = 0.05
 
 import pandas as pd
 import numpy as np
@@ -74,6 +74,34 @@ KNOWN_UNPRICED = {
 STOCK_SPLITS = {
     'TESLA':  [('2020-08-31', 5), ('2022-08-25', 3)],
     'NVIDIA': [('2024-06-10', 10)],
+    'AMAZON.COM': [('2022-06-06', 20)],
+    'SUPER MICRO COMPUTER': [('2024-10-01', 10)],
+    'SERVICENOW': [('2025-12-18', 5)],
+}
+# Instruments whose Datastream price series doesn't match what was traded, so
+# they're valued the old way (return index scaled to your trade prices):
+#   iShares R1000 Growth - traded a London share class (~£29), series is the US ETF
+#   Portage Biotech      - series is Alpha Compute after reverse splits
+#   Nexxen               - series switched listing (steady 0.49 ratio)
+PRICE_VIA_RETURN_INDEX = {
+    'ISHARES RUSSELL 1000 GROWTH',
+    'PORTAGE BIOTECH',
+    'NEXXEN (LON) INTERNATIONAL',
+}
+# Rights issues: Datastream scales prices before the ex-date down; these
+# factors restore the price you actually held at (quantity is unchanged because
+# the rights were sold, not taken up). Factor = cum-rights price / TERP.
+#   IAG: 3-for-2 at EUR0.92, ex-rights 14 Sep 2020, TERP EUR1.44 vs EUR2.21 close
+PRICE_ADJUSTMENTS = {
+    'INTL.CONS.AIRL.GP.': [('2020-09-14', 2.21 / 1.44)],
+}
+# Gaps that are genuine, not data errors - don't warn about these.
+#   Emmerson, Celadon - illiquid penny stocks with wide spreads
+#   Anthropic         - bought at the IPO price, closed higher on day one
+PRICE_CHECK_IGNORE = {
+    'EMMERSON',
+    'CELADON PHARMACEUTICALS SUSP - SUSP.01/07/25',
+    'ANTHROPIC A',
 }
 
 def normalize_instrument(n): return INSTRUMENT_NORMALIZATION.get(n, n)
@@ -87,9 +115,7 @@ def clean_tri_col(c):
 
 
 
-def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
-          CALIBRATION_TOTAL=CALIBRATION_TOTAL, CALIBRATION_CASH=CALIBRATION_CASH,
-          as_of=None):
+def build(INPUT_FILE, as_of=None):
     """Run the full pipeline on the workbook and return the data dict."""
     # ═════════════════════════════════════════════════════════════════════════════
     # LOAD DATA
@@ -146,6 +172,31 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
     tri_data.columns = tri_names
     tri_clean = {clean_tri_col(c): tri_data[c].dropna() for c in tri_names if pd.notna(c)}
 
+    # Prices sheet: same DSGRID layout and column order as Returns, so read it
+    # by position and key it with the Returns names.
+    price_clean = {}
+    try:
+        px_raw = pd.read_excel(INPUT_FILE, sheet_name='Prices', header=None)
+    except ValueError:
+        px_raw = None
+        data_warnings.append('No "Prices" sheet in the workbook - falling back to the old '
+                             'return-index valuation (less accurate).')
+    if px_raw is not None:
+        if px_raw.shape[1] != tri_raw.shape[1] or len(px_raw) != len(tri_raw):
+            data_warnings.append('The Prices sheet is not the same shape as the Returns sheet - make sure '
+                                 'both DSGRIDs use the same ticker list and dates.')
+        px_data = px_raw.iloc[5:, [1 + i for i in valid_cols]].apply(pd.to_numeric, errors='coerce')
+        px_data.index = pd.to_datetime(px_raw.iloc[5:, 0])
+        px_data.columns = tri_names
+        price_clean = {clean_tri_col(c): px_data[c].dropna() for c in tri_names if pd.notna(c)}
+        for _inst, _adjs in PRICE_ADJUSTMENTS.items():
+            _src = get_tri_source(_inst)
+            if _src in price_clean:
+                _ps = price_clean[_src].copy()
+                for _d, _f in _adjs:
+                    _ps[_ps.index < pd.Timestamp(_d)] *= _f
+                price_clean[_src] = _ps
+
     AS_OF = tri_data.index.max() if as_of is None else pd.Timestamp(as_of)
     print(f'  AS_OF: {AS_OF.date()}')
     print(f'  Trades: {len(trading_raw)} rows')
@@ -155,7 +206,7 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
     # BUILD INSTRUMENT INFO + FEE-CLEAN k
     # ═════════════════════════════════════════════════════════════════════════════
     instruments = trading_raw[trading_raw['Direction'].isin(['Buy','Sell'])]['Canonical'].unique()
-    print(f'\nComputing fee-clean k for {len(instruments)} instruments...')
+    print(f'\nSetting up {len(instruments)} instruments...')
 
     instrument_info = {}
     for inst in instruments:
@@ -224,25 +275,47 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
                 ti += 1
             qty_s[d] = max(q, 0)
         instrument_qty[inst] = qty_s
-        tri_aligned = tri_clean.get(info['tri_src']).reindex(date_range, method='ffill').fillna(0)
-        daily_inst_value[inst] = qty_s * tri_aligned * info['k']
+        px_s = None if inst in PRICE_VIA_RETURN_INDEX else price_clean.get(info['tri_src'])
+        if px_s is not None and not px_s.empty:
+            px_aligned = px_s.reindex(date_range, method='ffill').fillna(0)
+            daily_inst_value[inst] = qty_s * px_aligned
+            info['valuation'] = 'price'
+        else:
+            tri_aligned = tri_clean.get(info['tri_src']).reindex(date_range, method='ffill').fillna(0)
+            daily_inst_value[inst] = qty_s * tri_aligned * info['k']
+            info['valuation'] = 'tri_k'
+            if price_clean and (qty_s > 0).any() and inst not in PRICE_VIA_RETURN_INDEX:
+                data_warnings.append(f'No price series for "{inst}" - valued from the return index instead.')
 
     # ═════════════════════════════════════════════════════════════════════════════
-    # CALIBRATION
+    # PRICE CHECK: traded price vs that day's closing price
     # ═════════════════════════════════════════════════════════════════════════════
-    CAL_DATE = pd.Timestamp(CALIBRATION_DATE)
-    # If the calibration date is within date_range, apply it. Otherwise skip with a warning.
-    if CAL_DATE in date_range:
-        current_sec = sum(daily_inst_value[inst].get(CAL_DATE, 0) for inst in instrument_info)
-        target_sec = CALIBRATION_TOTAL - CALIBRATION_CASH
-        calib = target_sec / current_sec if current_sec > 0 else 1.0
-        print(f'\nCalibration: model £{current_sec:,.2f} -> target £{target_sec:,.2f}  (factor {calib:.6f})')
-        for inst in instrument_info:
-            instrument_info[inst]['k'] *= calib
-            daily_inst_value[inst] = daily_inst_value[inst] * calib
-    else:
-        print(f'\n⚠️  Calibration date {CALIBRATION_DATE} is not in TRI data — skipping calibration.')
-        calib = 1.0
+    price_check = {}
+    for inst, info in instrument_info.items():
+        if info.get('valuation') != 'price': continue
+        px_s = price_clean.get(info['tri_src'])
+        if px_s is None or px_s.empty: continue
+        gaps = []
+        for _, tr in trading_raw[(trading_raw['Canonical'] == inst)
+                                 & trading_raw['Direction'].isin(['Buy', 'Sell'])].iterrows():
+            qty = tr['Quantity']
+            if pd.isna(qty) or qty == 0 or pd.isna(tr['Value (£)']): continue
+            tc = abs(tr['Trading Costs']) if pd.notna(tr['Trading Costs']) else 0
+            v = abs(tr['Value (£)'])
+            cons = v - tc if tr['Direction'] == 'Buy' else v + tc
+            sm = 1
+            for sd, m in info['splits']:
+                if sd > tr['Trade date']: sm *= m
+            p_at = px_s[px_s.index >= tr['Trade date']]
+            if p_at.empty or p_at.iloc[0] == 0: continue
+            gaps.append((cons / (qty * sm)) / p_at.iloc[0] - 1)
+        if gaps:
+            med = float(np.median(gaps))
+            price_check[inst] = {'median_gap': med, 'n': len(gaps)}
+            if abs(med) > PRICE_CHECK_TOLERANCE and inst not in PRICE_CHECK_IGNORE:
+                data_warnings.append(
+                    f'"{inst}": your traded prices are typically {med*100:+.1f}% away from Datastream\'s '
+                    f'close on the trade date ({len(gaps)} trades) - check the price series, units or splits.')
 
     # ═════════════════════════════════════════════════════════════════════════════
     # COMPANY ROLL-UP + PORTFOLIO/CASH
@@ -352,7 +425,7 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
     period_data, period_std = {}, {}
     for p in PERIODS:
         sd = period_start_date(p)
-        g0, g1 = growth_100[sd], growth_100[AS_OF]
+        g0, g1 = (100.0 if p == 'ITD' else growth_100[sd]), growth_100[AS_OF]
         period_data[p] = (sd, g1/g0 - 1 if g0 != 0 else None)
         prets = actual_return[(actual_return.index > sd) & (actual_return.index <= AS_OF)]
         period_std[p] = prets.std() * np.sqrt(252) if len(prets) > 1 else None
@@ -456,6 +529,7 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
         v_start, v_end = portfolio[sd], portfolio[AS_OF]
         flow_during = ext_flow[(ext_flow.index > sd) & (ext_flow.index <= AS_OF)].sum()
         period_portfolio_pl[p] = v_end - v_start - flow_during
+        if p == 'ITD': period_portfolio_pl[p] = float(sinc_pl[AS_OF])  # include day one
 
     # Turnover: min(purchases, sales) / average portfolio value over the period
     # (standard fund-turnover definition, not annualised).
@@ -572,7 +646,7 @@ def build(INPUT_FILE, CALIBRATION_DATE=CALIBRATION_DATE,
         'period_stock_returns': period_stock_returns,
         'period_stock_avgweight': period_stock_avgweight,
         'co_trade_flow': co_trade_flow, 'company_daily_returns': company_daily_returns,
-        'data_warnings': data_warnings,
+        'data_warnings': data_warnings, 'price_check': price_check, 'price_clean': price_clean,
         'period_turnover': period_turnover, 'buy_flow': buy_flow, 'sell_flow': sell_flow,
     }
 

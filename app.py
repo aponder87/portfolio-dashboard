@@ -53,10 +53,10 @@ def find_workbook():
 
 
 @st.cache_data(show_spinner="Building portfolio data from the workbook (about 20 seconds)...")
-def load_data(path_str: str, file_size: int, cal: tuple):
-    """Run the pipeline. file_size/cal args bust the cache when inputs change."""
+def load_data(path_str: str, file_size: int):
+    """Run the pipeline. file_size busts the cache when the workbook changes."""
     import pipeline
-    return pipeline.build(path_str, *cal)
+    return pipeline.build(path_str)
 
 
 def get_data():
@@ -64,9 +64,7 @@ def get_data():
     if wb is None:
         st.error("No 'Model Performance.xlsx' found in the repo. Upload the workbook to GitHub.")
         st.stop()
-    import pipeline
-    cal = (pipeline.CALIBRATION_DATE, pipeline.CALIBRATION_TOTAL, pipeline.CALIBRATION_CASH)
-    return load_data(str(wb), wb.stat().st_size, cal)
+    return load_data(str(wb), wb.stat().st_size)
 
 
 D = get_data()
